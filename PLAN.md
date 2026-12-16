@@ -197,7 +197,11 @@ All transactions run at READ COMMITTED.
 
 ### 4.1 Request pipeline (API), in order
 
-1. **X-User-Id:** present and 1–50 characters (counted as code points), otherwise 400 INVALID_REQUEST. Not counted toward R8.
+1. **X-User-Id:** a global guard, so it runs only on routes that exist; GET /health is exempt (Docker's healthcheck and graders call it without a user).
+   - Node reads header values as latin1 and has already trimmed spaces at both ends. The guard decodes the bytes as UTF-8
+     (`TextDecoder` with `fatal: true, ignoreBOM: true`, so a leading BOM is kept); if they are not valid UTF-8, the raw latin1 value is kept.
+   - The decoded value must be 1–50 code points, otherwise 400 INVALID_REQUEST. Not counted toward R8.
+   - The guard puts the decoded value on the request; controllers read it with `@UserId()`, never from the raw header.
 2. **Idempotency lookup** (POST /holds and POST /holds/:id/confirm, only when an Idempotency-Key is present): the read-only lookup in §4.6. It either replays the stored response, returns 422, or lets the request continue.
 3. **Rate limiter** (POST /holds only, §4.7). Every hold request that gets here counts, including ones that later end in 400. A replay never gets here.
 4. **Request validation:**
@@ -508,6 +512,8 @@ Each step ends with output shown to you, and you commit it.
 3. **Create hold**, then T1.
 4. **Confirm, cancel, and the worker release** (no waitlist yet), then T2.
 5. **Rate limiter**, then T4. Then **idempotency** (lookup before the limiter), then T5.
+   - `ApiError` carries no headers yet, and `HttpErrorFilter` turns any 5xx that is not an `ApiError` into 500 INTERNAL_ERROR.
+     Let the filter set headers from the error, and throw the 429 (with `Retry-After`) and the 503 (Redis down, A21) as `ApiError`.
 6. **Waitlist** join/cancel, GET /me, offers inside the release transaction, then T3: the throw variant, then the SIGKILL variant.
 7. **Load script.** I'll ask before the first full run.
 8. **Web page, time-boxed to 2 hours**, built in this priority order:
@@ -516,6 +522,11 @@ Each step ends with output shown to you, and you commit it.
    3. error messages for every code (including the 429 wait);
    4. the waitlist and the offer notice (plus the bookings list);
    5. EN/AR with RTL.
+   Notes for the page:
+   - It loads the event by the seeded id, kept as a constant in the page, never "the first event": GET /events grows with every test run.
+   - It sends the name as X-User-Id encoded as its UTF-8 bytes in a latin1 string (`fetch` refuses other header values);
+     the API's X-User-Id guard decodes it back.
+   - It copes with non-JSON error bodies: nginx answers malformed URLs, 502 and 504 with HTML.
    Whatever doesn't fit in the 2 hours goes into the README's "skipped" section.
 9. **DESIGN.md and README.**
    - "Where the AI was wrong" is kept up to date from step 1. Entries so far:
@@ -540,10 +551,10 @@ Each step ends with output shown to you, and you commit it.
 | A10 | 404/409 responses are stored and replayed under an idempotency key for 24 h; 400s, 429s and 500s are not stored.                                                   |
 | A11 | An idempotency key is scoped to the user; the fingerprint includes the method and path. The 24 h runs from the first request; older keys count as absent.          |
 | A12 | Confirming or cancelling someone else's hold → 404. Cancelling someone else's waitlist entry → 404. Cancelling an already-cancelled entry → 204.                   |
-| A13 | A missing or empty X-User-Id, or one over 50 characters (counted as code points), → 400 INVALID_REQUEST. Exact match, not trimmed.                                 |
+| A13 | X-User-Id is decoded from latin1 bytes to UTF-8 (the raw value is kept when the bytes are not valid UTF-8; a leading BOM is kept), after Node has trimmed spaces at both ends. Missing, empty, or over 50 code points of the decoded value → 400 INVALID_REQUEST. |
 | A14 | Unknown eventId → 404 EVENT_NOT_FOUND (a new code).                                                                                                                |
 | A15 | `bookings` in GET /me is `[{ bookingId, seatIds, createdAt }]`.                                                                                                    |
-| A16 | The seed uses a fixed event UUID; GET /events is added so the page can find it.                                                                                    |
+| A16 | The seed uses the fixed event id `00000000-0000-4000-8000-000000000001`; the page uses it as a constant. GET /events is added to list events. |
 | A17 | Waitlist position is 1-based among waiting entries in that section, by join order; null once offered or cancelled.                                                 |
 | A18 | Load script: 1,000 users start at random offsets within 10 s, on a fresh event each run.                                                                           |
 | A19 | Cancelling a hold that is past expiry but not yet processed → 409 HOLD_NOT_ACTIVE.                                                                                 |
@@ -555,3 +566,14 @@ Each step ends with output shown to you, and you commit it.
 | A25 | Poison holds: skipped after 3 failed attempts per worker process (so up to 6 in total), logged as errors; the count resets on restart.                             |
 | A26 | Seat ids in the hold response follow the request order.                                                                                                            |
 | A27 | Joining a waitlist does not trigger matching; matching runs only when seats are released. A section can therefore have free seats and waiting entries at the same time, until the next release in that section. Also documented in the README. |
+| A28 | GET /health always answers 200, reports each connection (Postgres, Redis) in the body, and needs no X-User-Id. |
+| A29 | A29 merged into A16. |
+| A30 | Required env vars, checked at startup: INSTANCE_ID, DATABASE_URL and PG_POOL_SIZE for every process; REDIS_URL only for the API (the worker doesn't load RedisModule). |
+| A31 | The X-User-Id check runs only on routes that exist: an unknown route is 404 even without the header. |
+| A32 | Errors Nest raises itself use the same format with these codes: 404 → NOT_FOUND (unknown route), any other 4xx → INVALID_REQUEST (malformed JSON; a 413 body too large), anything else → 500 INTERNAL_ERROR. |
+| A33 | An event id that is not a UUID → 404 EVENT_NOT_FOUND, never 400. |
+| A34 | An event's `sections` come from its seats in the database, not from a fixed list. |
+| A35 | Two X-User-Id headers are merged by Node into "a, b" and accepted as that one user id. |
+| A36 | The same name sent as UTF-8 or as latin1 bytes is the same user ("José" either way). A name that mixes valid UTF-8 with an invalid byte is kept whole as raw latin1, so its non-ASCII part looks garbled. |
+| A37 | The page sends the name as its UTF-8 bytes in a latin1 string, because `fetch` refuses other header values. |
+| A38 | nginx's own errors (malformed URL, 502, 504) are HTML from nginx, not the JSON error format. |

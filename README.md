@@ -18,3 +18,5 @@ Tests run in a container against the running stack:
 ```sh
 npm test
 ```
+
+Each test file creates its own event and leaves it in the database afterwards, so a failed run can still be inspected. To reset everything (data, migrations and seed), run `docker compose down -v && docker compose up -d`.
