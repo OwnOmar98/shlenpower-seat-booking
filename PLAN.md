@@ -204,9 +204,11 @@ All transactions run at READ COMMITTED.
    - The guard puts the decoded value on the request; controllers read it with `@UserId()`, never from the raw header.
 2. **Idempotency lookup** (POST /holds and POST /holds/:id/confirm, only when an Idempotency-Key is present): the read-only lookup in §4.6. It either replays the stored response, returns 422, or lets the request continue.
 3. **Rate limiter** (POST /holds only, §4.7). Every hold request that gets here counts, including ones that later end in 400. A replay never gets here.
-4. **Request validation:**
-   - eventId exists, else 404 EVENT_NOT_FOUND.
+4. **Request validation**, before the business transaction, in this order (A40):
+   - eventId is a uuid, else 404 EVENT_NOT_FOUND.
    - seatIds: 1–6 items, no duplicates, each matching `^[A-E]-(10|[1-9])-(10|[1-9])$`, else 400.
+   - eventId exists, else 404 EVENT_NOT_FOUND.
+   - every seat id is a seat of this event, else 400.
    - holdId is a uuid, else 404.
    - Idempotency-Key, if present, is 1–255 characters, else 400. An over-long key simply isn't found by the lookup in step 2.
    - No 400 is ever stored under an idempotency key.
@@ -514,6 +516,9 @@ Each step ends with output shown to you, and you commit it.
 5. **Rate limiter**, then T4. Then **idempotency** (lookup before the limiter), then T5.
    - `ApiError` carries no headers yet, and `HttpErrorFilter` turns any 5xx that is not an `ApiError` into 500 INTERNAL_ERROR.
      Let the filter set headers from the error, and throw the 429 (with `Retry-After`) and the 503 (Redis down, A21) as `ApiError`.
+   - `withTransaction` rolls back on any throw, but a stored domain 409 needs ROLLBACK TO SAVEPOINT biz, store, COMMIT, then return
+     the 409. The business callback returns the domain error as a value; it is thrown after COMMIT. No second transaction path.
+   - Store the JSON-serialized response body (`expiresAt` is a `Date` until serialized), so a replay is byte-identical.
 6. **Waitlist** join/cancel, GET /me, offers inside the release transaction, then T3: the throw variant, then the SIGKILL variant.
 7. **Load script.** I'll ask before the first full run.
 8. **Web page, time-boxed to 2 hours**, built in this priority order:
@@ -548,7 +553,7 @@ Each step ends with output shown to you, and you commit it.
 | A7  | An entry stays `offered` after its offer expires or is confirmed; it gets no second offer. The user may join again.                                                |
 | A8  | T4 "accepted" means "not 429": 10 non-429 responses and 5 × 429.                                                                                                   |
 | A9  | Every POST /holds that passes the X-User-Id check counts toward R8, including ones that end in 400 or 409. Two exceptions: idempotent replays (answered before the limiter) and 429s (not added to the window). A malformed JSON body is rejected by the body parser before the X-User-Id check, so it doesn't count either. |
-| A10 | 404/409 responses are stored and replayed under an idempotency key for 24 h; 400s, 429s and 500s are not stored.                                                   |
+| A10 | 404/409 responses decided inside the business transaction are stored and replayed under an idempotency key for 24 h. EVENT_NOT_FOUND and the 400s are decided before it and are not stored (A40); neither are 429s and 500s. |
 | A11 | An idempotency key is scoped to the user; the fingerprint includes the method and path. The 24 h runs from the first request; older keys count as absent.          |
 | A12 | Confirming or cancelling someone else's hold → 404. Cancelling someone else's waitlist entry → 404. Cancelling an already-cancelled entry → 204.                   |
 | A13 | X-User-Id is decoded from latin1 bytes to UTF-8 (the raw value is kept when the bytes are not valid UTF-8; a leading BOM is kept), after Node has trimmed spaces at both ends. Missing, empty, or over 50 code points of the decoded value → 400 INVALID_REQUEST. |
@@ -577,3 +582,6 @@ Each step ends with output shown to you, and you commit it.
 | A36 | The same name sent as UTF-8 or as latin1 bytes is the same user ("José" either way). A name that mixes valid UTF-8 with an invalid byte is kept whole as raw latin1, so its non-ASCII part looks garbled. |
 | A37 | The page sends the name as its UTF-8 bytes in a latin1 string, because `fetch` refuses other header values. |
 | A38 | nginx's own errors (malformed URL, 502, 504) are HTML from nginx, not the JSON error format. |
+| A39 | SEAT_UNAVAILABLE puts `unavailable` inside the error object: `{ "error": { "code", "message", "unavailable": [...] } }`, in request order. |
+| A40 | Create-hold checks in this order: event id not a UUID → 404; body (1–6 well-formed, distinct seat ids) → 400; event missing → 404; a well-formed id that isn't a seat of this event → 400. All of these run before the transaction, so none is ever stored under an idempotency key. |
+| A41 | Two concurrent hold requests by one user for the same seat: the second waits on the seat lock and gets SEAT_UNAVAILABLE, not ACTIVE_HOLD_EXISTS. With different seats, the partial unique index answers ACTIVE_HOLD_EXISTS. |

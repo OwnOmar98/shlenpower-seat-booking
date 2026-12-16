@@ -9,7 +9,8 @@
   "scripts": {
     "test": "docker compose run --rm --build tools npm run test -w tests",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "typecheck": "tsc --noEmit -p apps/backend && tsc --noEmit -p apps/web && tsc --noEmit -p tests"
   },
   "devDependencies": {
     "prettier": "^3.10.3"

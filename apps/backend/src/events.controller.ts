@@ -3,7 +3,7 @@ import { Pool } from 'pg';
 import { ApiError } from './http/api-error';
 import { UserId } from './http/user-id.guard';
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const EVENT_COLUMNS = `
   e.id, e.name, e.starts_at AS "startsAt", e.timezone,
@@ -62,6 +62,6 @@ export class EventsController {
   }
 }
 
-function eventNotFound() {
+export function eventNotFound() {
   return new ApiError(404, 'EVENT_NOT_FOUND', 'Event not found');
 }

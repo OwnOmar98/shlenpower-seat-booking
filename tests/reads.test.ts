@@ -1,6 +1,14 @@
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
-import pg from 'pg';
-import { RUN, api, createEvent, db } from './helpers';
+import {
+  RUN,
+  api,
+  bindSeat,
+  bookSeat,
+  createEvent,
+  db,
+  deadHoldLocker,
+  insertHold,
+} from './helpers';
 
 const owner = `owner-${RUN}`;
 const other = `other-${RUN}`;
@@ -12,79 +20,28 @@ const asHeader = (name: string) => Buffer.from(name, 'utf8').toString('latin1');
 const latin1 = `Jos\u00e9-${RUN}`; // é sent as the single byte 0xE9: not UTF-8, kept as is
 let eventId: string;
 
-// Holds the row locks on the dead holds for the whole file: the sweeper claims with SKIP LOCKED,
-// so it can't release them while the tests read.
-const lock = new pg.Client({ connectionString: process.env.DATABASE_URL });
-let lockOpen = false;
-let lockError: Error | undefined;
-// A dropped connection (e.g. past Postgres's 30 s idle-in-transaction timeout) emits 'error';
-// unhandled, it would crash the file. Record it and fail in afterAll with the cause.
-lock.on('error', (err) => (lockError = err));
-
-// Inserts a hold the same way the API will: both timestamps from one clock_timestamp().
-async function hold(userId: string, ageMinutes = 0, status = 'active') {
-  const { rows } = await db.query(
-    `INSERT INTO holds (event_id, user_id, status, created_at, expires_at)
-     SELECT $1, $2, $3, t, t + interval '10 minutes'
-       FROM (SELECT clock_timestamp() - make_interval(mins => $4) AS t) c
-     RETURNING id`,
-    [eventId, userId, status, ageMinutes],
-  );
-  return rows[0].id as string;
-}
-
-async function pointSeat(
-  seatId: string,
-  column: 'current_hold_id' | 'current_booking_id',
-  id: string,
-) {
-  await db.query(
-    `UPDATE seats SET ${column} = $3, updated_at = clock_timestamp() WHERE event_id = $1 AND seat_id = $2`,
-    [eventId, seatId, id],
-  );
-}
-
-// A hold the worker would release, locked before it can. A worker can still claim it between
-// the INSERT's commit and our lock; then it is already released and we try a new one.
-async function lockedDeadHold(userId: string, seatId: string, ageMinutes: number, status: string) {
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const id = await hold(userId, ageMinutes, status);
-    const { rows } = await lock.query(
-      'SELECT released_at FROM holds WHERE id = $1 FOR NO KEY UPDATE',
-      [id],
-    );
-    if (rows[0].released_at === null) return pointSeat(seatId, 'current_hold_id', id);
-  }
-  throw new Error(`a worker released every hold for ${seatId} before the test could lock it`);
-}
+const locker = deadHoldLocker();
 
 beforeAll(async () => {
-  await lock.connect();
-  await lock.query('BEGIN');
-  lockOpen = true;
+  await locker.open();
   eventId = await createEvent('Reads test');
   // A-1-1: owner's live hold. A-1-2: other's booking.
-  await pointSeat('A-1-1', 'current_hold_id', await hold(owner));
-  const confirmed = await hold(other, 0, 'confirmed');
-  const booking = await db.query(
-    `INSERT INTO bookings (event_id, hold_id, user_id) VALUES ($1, $2, $3) RETURNING id`,
-    [eventId, confirmed, other],
-  );
-  await pointSeat('A-1-2', 'current_booking_id', booking.rows[0].id);
+  await bindSeat(eventId, 'A-1-1', await insertHold(eventId, owner));
+  await bookSeat(eventId, other, 'A-1-2');
   // A-1-3: late's hold, past expiry. A-1-4: quitter's cancelled hold. Neither released yet.
-  await lockedDeadHold(late, 'A-1-3', 11, 'active');
-  await lockedDeadHold(quitter, 'A-1-4', 0, 'cancelled');
+  await locker.deadHold(eventId, late, 'A-1-3', 11, 'active');
+  await locker.deadHold(eventId, quitter, 'A-1-4', 0, 'cancelled');
   // A-1-5, A-1-6: live holds of the Arabic and the latin1 user.
-  await pointSeat('A-1-5', 'current_hold_id', await hold(arabic));
-  await pointSeat('A-1-6', 'current_hold_id', await hold(latin1));
+  await bindSeat(eventId, 'A-1-5', await insertHold(eventId, arabic));
+  await bindSeat(eventId, 'A-1-6', await insertHold(eventId, latin1));
 });
 
 afterAll(async () => {
-  if (lockOpen && !lockError) await lock.query('ROLLBACK');
-  await lock.end();
-  await db.end();
-  if (lockError)
-    throw new Error(`lock connection dropped, dead holds were unprotected: ${lockError.message}`);
+  try {
+    await locker.close();
+  } finally {
+    await db.end();
+  }
 });
 
 async function seatStatuses(userId: string) {

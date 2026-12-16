@@ -11,14 +11,15 @@ export class HttpErrorFilter implements ExceptionFilter {
   constructor(private readonly adapterHost: HttpAdapterHost) {}
 
   catch(exception: unknown, host: ArgumentsHost) {
-    const { status, code, message } = this.describe(exception);
+    const { status, code, message, details } = this.describe(exception);
     const res = host.switchToHttp().getResponse();
-    this.adapterHost.httpAdapter.reply(res, { error: { code, message } }, status);
+    this.adapterHost.httpAdapter.reply(res, { error: { ...details, code, message } }, status);
   }
 
   private describe(exception: unknown) {
     if (exception instanceof ApiError) {
-      return { status: exception.getStatus(), code: exception.code, message: exception.message };
+      const { code, message, details } = exception;
+      return { status: exception.getStatus(), code, message, details };
     }
     // Nest's own exceptions, and body-parser errors (they carry a 4xx `status`)
     const status =
