@@ -4,6 +4,11 @@ import { UUID } from '../common/uuid';
 import { withTransaction } from '../db/transaction';
 import { eventNotFound } from '../events/events.errors';
 import {
+  IdempotentRequest,
+  checkKey,
+  withIdempotentTransaction,
+} from '../idempotency/idempotency.service';
+import {
   activeHoldExists,
   holdExpired,
   holdNotActive,
@@ -20,20 +25,19 @@ export class HoldsService {
   constructor(@Inject(Pool) private readonly pool: Pool) {}
 
   // Validation order: PLAN.md §4.1 step 4.
-  async create(eventId: string, rawSeatIds: unknown, userId: string) {
+  async create(eventId: string, rawSeatIds: unknown, userId: string, req?: IdempotentRequest) {
     if (!UUID.test(eventId)) throw eventNotFound();
     const seatIds = parseSeatIds(rawSeatIds);
     await this.checkSeatsExist(eventId, seatIds);
-    // Every 400/404 is decided above, outside the transaction: none is stored under a key.
-    return withTransaction(this.pool, (client) => {
-      // Step 5: [key] claim the idempotency row and SAVEPOINT biz here (§4.6).
-      return createHold(client, eventId, userId, seatIds);
-    });
+    checkKey(req);
+    // Every 400/404 is decided above, outside the transaction: none is stored under a key (A40).
+    return this.transaction((client) => createHold(client, eventId, userId, seatIds), req);
   }
 
-  async confirm(holdId: string, userId: string) {
+  async confirm(holdId: string, userId: string, req?: IdempotentRequest) {
     if (!UUID.test(holdId)) throw holdNotFound();
-    return withTransaction(this.pool, (client) => confirmHold(client, holdId, userId));
+    checkKey(req);
+    return this.transaction((client) => confirmHold(client, holdId, userId), req);
   }
 
   // PLAN.md §4.4.
@@ -48,6 +52,11 @@ export class HoldsService {
       );
       if (rowCount === 0) throw holdNotActive(); // A19: past expiry counts as not active
     });
+  }
+
+  // With an Idempotency-Key, the transaction also claims the key and stores the response (§4.6).
+  private transaction<T>(fn: (client: PoolClient) => Promise<T>, req?: IdempotentRequest) {
+    return req ? withIdempotentTransaction(this.pool, fn, req) : withTransaction(this.pool, fn);
   }
 
   private async checkSeatsExist(eventId: string, seatIds: string[]) {

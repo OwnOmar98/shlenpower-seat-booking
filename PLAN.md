@@ -161,13 +161,23 @@ CREATE TABLE idempotency_keys (
   key             varchar(255) NOT NULL,
   request_hash    varchar(64)  NOT NULL,
   response_status smallint,                         -- NULL until the response is stored (savepoint flow)
-  response_body   jsonb,
+  response_body   jsonb,                            -- text since migration 002 (below)
   created_at      timestamptz  NOT NULL DEFAULT now(),
   PRIMARY KEY (user_id, key)
 );
 CREATE INDEX idempotency_cleanup ON idempotency_keys (created_at);
 -- Lookups treat rows older than 24 h as absent; the worker cleanup only reclaims space.
 ```
+
+Migration `002_idempotency_response_text.sql` (step 5) changes one column:
+
+```sql
+ALTER TABLE idempotency_keys
+  ALTER COLUMN response_body TYPE text USING response_body #>> '{}';
+```
+
+A stored response must replay byte for byte, and jsonb reorders object keys (`{"holdId","seatIds","status","expiresAt"}`
+comes back as `holdId, status, seatIds, expiresAt`). The column holds the response's exact JSON text.
 
 ### Review notes (the schema stays as is; these rules go into the code)
 
@@ -378,11 +388,12 @@ Any seats still free at commit are back on sale.
 ### 4.6 Idempotency (POST /holds, POST /holds/:id/confirm)
 
 - **Hash:** `request_hash = sha256(method + ' ' + path-with-ids + '\n' + canonicalJSON(body))`.
+  - The ids in the path are lowercased, so the same id in capitals is the same request.
   - canonicalJSON sorts object keys and keeps arrays as sent, so seat order matters.
   - A missing body counts as `{}`.
 - **Lookup (read-only, before the limiter, outside any transaction):**
   `SELECT request_hash, response_status, response_body FROM idempotency_keys WHERE user_id=$u AND key=$k AND created_at > clock_timestamp() - interval '24 hours'`
-  - same hash: replay the stored status and body (no rate limit, no business logic).
+  - same hash: replay the stored status and body text as is (no rate limit, no business logic).
   - different hash: 422 IDEMPOTENCY_KEY_REUSED.
   - not found (keys older than 24 h count as absent): continue.
 - **Claim, the first statement of the business transaction:**
@@ -395,9 +406,9 @@ Any seats still free at commit are back on sale.
   RETURNING 1
   ```
 
-  - No row returned means a concurrent request with the same key committed first; this INSERT waited on its lock. ROLLBACK, run the lookup again, then replay or return 422.
+  - No row returned means a concurrent request with the same key committed first; this INSERT waited on its lock. It wrote nothing, so the transaction commits; then run the lookup again, and replay or return 422.
 - **`SAVEPOINT biz`, then the business steps:**
-  - success: `UPDATE idempotency_keys SET response_status, response_body`.
+  - success: `UPDATE idempotency_keys SET response_status=$s, response_body=$text`, where `$text` is `JSON.stringify(body)`, the exact bytes the response sends.
   - domain error (404/409): `ROLLBACK TO SAVEPOINT biz`, then store the error response the same way.
   - unexpected error (500): full ROLLBACK, nothing stored, so a retry with the same key executes again.
 - **"Identical"** means the same status code and the same body. The `X-Instance` header may differ between the two responses.
@@ -534,10 +545,17 @@ Each step ends with output shown to you, and you commit it.
 5. **Rate limiter**, then T4. Then **idempotency** (lookup before the limiter), then T5.
    - `ApiError` carries no headers yet, and `HttpErrorFilter` turns any 5xx that is not an `ApiError` into 500 INTERNAL_ERROR.
      Let the filter set headers from the error, and throw the 429 (with `Retry-After`) and the 503 (Redis down, A21) as `ApiError`.
-   - The callback may throw ApiError (4xx). `withTransaction(pool, fn, key?)` catches it. With a key: ROLLBACK TO SAVEPOINT biz,
-     store the response, COMMIT, rethrow. Without a key: ROLLBACK, rethrow. Any other error: ROLLBACK, rethrow. This applies to
-     every 404/409 decided inside the transaction (confirm's 404 HOLD_NOT_FOUND too).
-   - Store the JSON-serialized response body (`expiresAt` is a `Date` until serialized), so a replay is byte-identical.
+   - Built: `db/withTransaction(pool, fn)` stays plain BEGIN/COMMIT/ROLLBACK and knows nothing of idempotency.
+     `idempotency/withIdempotentTransaction(pool, fn, req)` runs `withTransaction(pool, c => claimAndRun(c, fn, req))`:
+     claim the key, SAVEPOINT biz, run fn. Success: store the response. An ApiError (4xx): ROLLBACK TO SAVEPOINT biz, store the
+     error response. Both commit, and the ApiError is rethrown after COMMIT. Any other error: the whole transaction rolls back
+     and nothing is stored. A lost claim wrote nothing, so it commits, then the lookup runs again (replay or 422).
+     HoldsService picks `withIdempotentTransaction` when the request has a key. This applies to every 404/409 decided inside
+     the transaction (confirm's 404 HOLD_NOT_FOUND too).
+   - The response body is stored as `JSON.stringify(body)` text (`expiresAt` is a `Date` until serialized), so a replay is
+     byte-identical (migration 002).
+   - A replay is thrown as `common/Replay(status, body)` and written by `HttpErrorFilter` unchanged: a handler's return value
+     always gets the route's own status, and a stored 409 must replay as 409. A replay is not an error; logging must not treat it as one.
 6. **Waitlist** join/cancel, GET /me, offers inside the release transaction, then T3: the throw variant, then the SIGKILL variant.
    - The release's lock order becomes hold row -> section advisory locks (sorted) -> seats (§4.5 steps 2-4). Build step 4's release locks
      only the hold's own seats; build step 6 adds §4.5 steps 2-4: the section locks, then the released and free seats.
@@ -586,7 +604,7 @@ Each step ends with output shown to you, and you commit it.
 | A18 | Load script: 1,000 users start at random offsets within 10 s, on a fresh event each run.                                                                           |
 | A19 | Cancelling a hold that is past expiry but not yet processed → 409 HOLD_NOT_ACTIVE.                                                                                 |
 | A20 | A hold may span sections. On release, each affected section is matched separately, in alphabetical order.                                                          |
-| A21 | Redis unavailable → POST /holds returns 503 (fail closed, because R8 is graded); other endpoints keep working.                            |
+| A21 | Redis unavailable → POST /holds returns 503 SERVICE_UNAVAILABLE (a new code; fail closed, because R8 is graded); other endpoints keep working. |
 | A22 | Two concurrent first-time requests with the same key both pass the limiter (2 slots used); only one executes.                                                      |
 | A23 | "Identical responses" means the same status and body; `X-Instance` may differ.                                                                                     |
 | A24 | Offer seats: the lowest row with enough consecutive seat numbers, lowest numbers first; otherwise the first free seats in (section, row, number) order.            |
@@ -608,3 +626,6 @@ Each step ends with output shown to you, and you commit it.
 | A40 | Create-hold checks in this order: event id not a UUID → 404; body (1–6 well-formed, distinct seat ids) → 400; event missing → 404; a well-formed id that isn't a seat of this event → 400. All of these run before the transaction, so none is ever stored under an idempotency key. |
 | A41 | Two concurrent hold requests by one user for the same seat: the second waits on the seat lock and gets SEAT_UNAVAILABLE, not ACTIVE_HOLD_EXISTS. With different seats, the partial unique index answers ACTIVE_HOLD_EXISTS. |
 | A42 | The confirm response lists `seatIds` in seat order (section, row, number). hold_seats keeps no request order, so the order of the hold response (A26) can't be repeated. |
+| A43 | The hold rate limit is per user across all events (key `rl:hold:{userId}`), not per event. Retry-After is the whole seconds until the oldest counted request leaves the 60 s window, rounded up, at least 1. |
+| A44 | Redis commands time out after 1 s (a hanging Redis gives a 503 in about 1 s, and /health reports it down). A hold request that timed out may still be counted in the window once Redis catches up, although it got a 503. |
+| A45 | The Idempotency-Key is used exactly as sent (it is not UTF-8 decoded like X-User-Id), and its 1–255 limit counts characters as Node reads them, one per byte. An empty Idempotency-Key header counts as present, so it gets 400. A request with an invalid key still counts toward R8, because the limiter runs before validation (A9). |

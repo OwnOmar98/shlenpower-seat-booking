@@ -1,6 +1,7 @@
 import { ArgumentsHost, Catch, ExceptionFilter, HttpException, Logger } from '@nestjs/common';
 import { HttpAdapterHost } from '@nestjs/core';
-import { ApiError } from './api-error';
+import { ApiError, errorBody } from './api-error';
+import { Replay } from './replay';
 
 // Every error leaves the API as { error: { code, message } }, including Nest's own
 // (unknown route) and the body parser's (malformed JSON).
@@ -11,9 +12,21 @@ export class HttpErrorFilter implements ExceptionFilter {
   constructor(private readonly adapterHost: HttpAdapterHost) {}
 
   catch(exception: unknown, host: ArgumentsHost) {
-    const { status, code, message, details } = this.describe(exception);
     const res = host.switchToHttp().getResponse();
-    this.adapterHost.httpAdapter.reply(res, { error: { ...details, code, message } }, status);
+    const { httpAdapter } = this.adapterHost;
+    if (exception instanceof Replay) {
+      // Not an error (see Replay): the stored JSON text, sent unchanged, with the Content-Type
+      // res.json() sets.
+      httpAdapter.setHeader(res, 'Content-Type', 'application/json; charset=utf-8');
+      return httpAdapter.reply(res, exception.body, exception.status);
+    }
+    const { status, code, message, details } = this.describe(exception);
+    if (exception instanceof ApiError) {
+      for (const [name, value] of Object.entries(exception.headers ?? {})) {
+        httpAdapter.setHeader(res, name, value);
+      }
+    }
+    httpAdapter.reply(res, errorBody(code, message, details), status);
   }
 
   private describe(exception: unknown) {

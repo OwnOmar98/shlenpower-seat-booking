@@ -7,8 +7,10 @@ import { required } from '../config/config.module';
   providers: [
     {
       provide: Redis,
-      // fail a command after one reconnect attempt instead of queueing it forever
-      useFactory: () => new Redis(required('REDIS_URL'), { maxRetriesPerRequest: 1 }),
+      // Fail a command after one reconnect attempt instead of queueing it forever, and after 1 s
+      // when Redis is reachable but not answering (the limiter turns both into a 503, A21).
+      useFactory: () =>
+        new Redis(required('REDIS_URL'), { maxRetriesPerRequest: 1, commandTimeout: 1000 }),
     },
   ],
   exports: [Redis],
