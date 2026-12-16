@@ -1,4 +1,4 @@
-import { Body, Controller, HttpCode, Inject, Param, Post } from '@nestjs/common';
+import { Body, Controller, Delete, HttpCode, Inject, Param, Post } from '@nestjs/common';
 import { DatabaseError, Pool, PoolClient } from 'pg';
 import { withTransaction } from './db/transaction';
 import { UUID, eventNotFound } from './events.controller';
@@ -28,6 +28,30 @@ export class HoldsController {
     return withTransaction(this.pool, (client) => {
       // Step 5: [key] claim the idempotency row and SAVEPOINT biz here (§4.6).
       return createHold(client, eventId, userId, seatIds);
+    });
+  }
+
+  // PLAN.md §4.3. Step 5 adds the idempotency lookup before, and the claim inside, the transaction.
+  @Post('holds/:holdId/confirm')
+  @HttpCode(200)
+  async confirm(@Param('holdId') holdId: string, @UserId() userId: string) {
+    if (!UUID.test(holdId)) throw holdNotFound();
+    return withTransaction(this.pool, (client) => confirmHold(client, holdId, userId));
+  }
+
+  // PLAN.md §4.4. Seats are left to the worker (A1).
+  @Delete('holds/:holdId')
+  @HttpCode(204)
+  async cancel(@Param('holdId') holdId: string, @UserId() userId: string) {
+    if (!UUID.test(holdId)) throw holdNotFound();
+    await withTransaction(this.pool, async (client) => {
+      await lockOwnHold(client, holdId, userId);
+      const { rowCount } = await client.query(
+        `UPDATE holds SET status = 'cancelled'
+          WHERE id = $1 AND status = 'active' AND expires_at > clock_timestamp()`,
+        [holdId],
+      );
+      if (rowCount === 0) throw holdNotActive(); // A19: past expiry counts as not active
     });
   }
 
@@ -108,6 +132,58 @@ async function createHold(client: PoolClient, eventId: string, userId: string, s
   return { holdId: hold.id, seatIds, status: 'active', expiresAt: hold.expires_at };
 }
 
+// 1. Lock the hold row first (§3); someone else's hold is reported as missing (A12).
+async function lockOwnHold(client: PoolClient, holdId: string, userId: string) {
+  const { rows } = await client.query<{ event_id: string; user_id: string; status: string }>(
+    'SELECT event_id, user_id, status FROM holds WHERE id = $1 FOR NO KEY UPDATE',
+    [holdId],
+  );
+  if (rows.length === 0 || rows[0].user_id !== userId) throw holdNotFound();
+  return rows[0];
+}
+
+// PLAN.md §4.3, lock order §3: the hold row, then its seats sorted, then the seat write.
+async function confirmHold(client: PoolClient, holdId: string, userId: string) {
+  const hold = await lockOwnHold(client, holdId, userId);
+  if (hold.status === 'expired') throw holdExpired();
+  if (hold.status !== 'active') throw holdNotActive();
+  // 2. The expiry decision, in its own statement after the lock wait (R5).
+  const confirmed = await client.query(
+    `UPDATE holds SET status = 'confirmed'
+      WHERE id = $1 AND status = 'active' AND expires_at > clock_timestamp()`,
+    [holdId],
+  );
+  if (confirmed.rowCount === 0) throw holdExpired();
+  // 3.
+  const {
+    rows: [booking],
+  } = await client.query<{ id: string }>(
+    'INSERT INTO bookings (event_id, hold_id, user_id) VALUES ($1, $2, $3) RETURNING id',
+    [hold.event_id, holdId, userId],
+  );
+  // 4. Lock the hold's seats in the one sorted SELECT (§3) before writing them: without it this
+  // UPDATE and a create-hold on the same seats can deadlock.
+  const { rows: seats } = await client.query<{ seat_id: string; current_hold_id: string | null }>(
+    `SELECT s.seat_id, s.current_hold_id FROM seats s
+       JOIN hold_seats hs ON hs.event_id = s.event_id AND hs.seat_id = s.seat_id
+      WHERE hs.hold_id = $1
+      ORDER BY s.section, s.row_number, s.seat_number FOR NO KEY UPDATE OF s`,
+    [holdId],
+  );
+  const updated = await client.query(
+    `UPDATE seats SET current_booking_id = $3, current_hold_id = NULL, updated_at = clock_timestamp()
+      WHERE event_id = $1 AND current_hold_id = $2`,
+    [hold.event_id, holdId, booking.id],
+  );
+  // Every seat of an active hold points at it (PLAN.md §2 note 7); anything else is a bug: 500.
+  if (updated.rowCount !== seats.length || seats.some((s) => s.current_hold_id !== holdId)) {
+    throw new Error(
+      `hold ${holdId}: updated ${updated.rowCount} seats, hold_seats has ${seats.length}`,
+    );
+  }
+  return { bookingId: booking.id, seatIds: seats.map((s) => s.seat_id) };
+}
+
 function parseSeatIds(value: unknown): string[] {
   if (!Array.isArray(value) || value.length === 0) {
     throw invalid('seatIds must be a non-empty array of seat ids');
@@ -130,4 +206,16 @@ function invalid(message: string) {
 
 function activeHoldExists() {
   return new ApiError(409, 'ACTIVE_HOLD_EXISTS', 'You already have an active hold for this event');
+}
+
+function holdNotFound() {
+  return new ApiError(404, 'HOLD_NOT_FOUND', 'Hold not found');
+}
+
+function holdExpired() {
+  return new ApiError(409, 'HOLD_EXPIRED', 'The hold has expired');
+}
+
+function holdNotActive() {
+  return new ApiError(409, 'HOLD_NOT_ACTIVE', 'The hold is no longer active');
 }

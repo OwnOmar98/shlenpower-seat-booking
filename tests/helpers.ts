@@ -123,3 +123,27 @@ export function deadHoldLocker() {
     },
   };
 }
+
+// Moves a hold's expiry to now + offsetMs (negative: already past). Both timestamps in one
+// UPDATE, or the 10-minute CHECK rejects it (PLAN.md §2 note 2). Returns the new expires_at.
+export async function setExpiry(holdId: string, offsetMs: number) {
+  const { rows } = await db.query<{ expires_at: Date }>(
+    `UPDATE holds SET created_at = t - interval '10 minutes', expires_at = t
+       FROM (SELECT clock_timestamp() + make_interval(secs => $2::float8 / 1000) AS t) c
+      WHERE id = $1
+      RETURNING expires_at`,
+    [holdId, offsetMs],
+  );
+  return rows[0].expires_at;
+}
+
+// Polls check() every 25 ms until it returns a value other than undefined, or timeoutMs passes.
+export async function waitFor<T>(check: () => Promise<T | undefined>, timeoutMs: number) {
+  const start = Date.now();
+  for (;;) {
+    const value = await check();
+    if (value !== undefined) return { value, ms: Date.now() - start };
+    if (Date.now() - start > timeoutMs) throw new Error(`condition not met within ${timeoutMs} ms`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}

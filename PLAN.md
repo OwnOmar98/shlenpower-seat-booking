@@ -26,8 +26,9 @@ apps/backend/             one NestJS project, plain pg (no ORM), two entrypoints
                           releaseHold returns (the hold was already released). Compose never sets it.
   src/worker/             WorkerModule = DbModule + ConfigModule + ReleaseService + SweeperService
                           ReleaseService: releaseHold(holdId, hooks?) and the shared release steps
-                          SweeperService: start() runs the 500 ms loop; onApplicationShutdown stops it and waits
-                          for the in-flight transaction; also runs the idempotency key cleanup
+                          SweeperService: start() runs the 500 ms loop; beforeApplicationShutdown stops it and waits
+                          for the in-flight transaction (not onApplicationShutdown: Nest runs DbModule's first, which
+                          would end the pool under it); also runs the idempotency key cleanup
 apps/web/                 Next.js page; rewrites /api/* -> http://nginx (same origin, no CORS)
 tests/                    Vitest integration tests T1-T5 + helpers (per-test event fixture)
 load/                     load script
@@ -257,9 +258,14 @@ BEGIN
        WHERE id=$h AND status='active' AND expires_at > clock_timestamp()
      -> 0 rows: 409 HOLD_EXPIRED
   3. INSERT INTO bookings (event_id, hold_id, user_id) RETURNING id
-  4. UPDATE seats SET current_booking_id=$b, current_hold_id=NULL, updated_at=clock_timestamp()
+  4. SELECT s.seat_id, s.current_hold_id FROM seats s JOIN hold_seats hs USING (event_id, seat_id)
+       WHERE hs.hold_id=$h
+       ORDER BY s.section, s.row_number, s.seat_number FOR NO KEY UPDATE OF s
+     -- the sorted seat lock (§3) before the seat write: an UPDATE alone locks the seats in scan
+     -- order, and a create-hold asking for the same seats (it locks them sorted) would deadlock with it
+  5. UPDATE seats SET current_booking_id=$b, current_hold_id=NULL, updated_at=clock_timestamp()
        WHERE event_id=$e AND current_hold_id=$h
-     -> rowcount <> count(hold_seats of $h): throw (500, full rollback; an invariant broke)
+     -> rowcount <> step-4 rows, or a step-4 seat not on $h: throw (500, full rollback; an invariant broke)
   [key] store response
 COMMIT -> 200 { bookingId, seatIds }
 ```
@@ -516,10 +522,14 @@ Each step ends with output shown to you, and you commit it.
 5. **Rate limiter**, then T4. Then **idempotency** (lookup before the limiter), then T5.
    - `ApiError` carries no headers yet, and `HttpErrorFilter` turns any 5xx that is not an `ApiError` into 500 INTERNAL_ERROR.
      Let the filter set headers from the error, and throw the 429 (with `Retry-After`) and the 503 (Redis down, A21) as `ApiError`.
-   - `withTransaction` rolls back on any throw, but a stored domain 409 needs ROLLBACK TO SAVEPOINT biz, store, COMMIT, then return
-     the 409. The business callback returns the domain error as a value; it is thrown after COMMIT. No second transaction path.
+   - The callback may throw ApiError (4xx). `withTransaction(pool, fn, key?)` catches it. With a key: ROLLBACK TO SAVEPOINT biz,
+     store the response, COMMIT, rethrow. Without a key: ROLLBACK, rethrow. Any other error: ROLLBACK, rethrow. This applies to
+     every 404/409 decided inside the transaction (confirm's 404 HOLD_NOT_FOUND too).
    - Store the JSON-serialized response body (`expiresAt` is a `Date` until serialized), so a replay is byte-identical.
 6. **Waitlist** join/cancel, GET /me, offers inside the release transaction, then T3: the throw variant, then the SIGKILL variant.
+   - The release's lock order becomes hold row -> section advisory locks (sorted) -> seats (§4.5 steps 2-4). Build step 4's release locks
+     only the hold's own seats; build step 6 adds §4.5 steps 2-4: the section locks, then the released and free seats.
+   - T3's throw variant must also cover the 3-attempt skip path (A25), which has no test yet.
 7. **Load script.** I'll ask before the first full run.
 8. **Web page, time-boxed to 2 hours**, built in this priority order:
    1. seat grid with 1 s polling (plus the name field and the event time it needs);
@@ -585,3 +595,4 @@ Each step ends with output shown to you, and you commit it.
 | A39 | SEAT_UNAVAILABLE puts `unavailable` inside the error object: `{ "error": { "code", "message", "unavailable": [...] } }`, in request order. |
 | A40 | Create-hold checks in this order: event id not a UUID → 404; body (1–6 well-formed, distinct seat ids) → 400; event missing → 404; a well-formed id that isn't a seat of this event → 400. All of these run before the transaction, so none is ever stored under an idempotency key. |
 | A41 | Two concurrent hold requests by one user for the same seat: the second waits on the seat lock and gets SEAT_UNAVAILABLE, not ACTIVE_HOLD_EXISTS. With different seats, the partial unique index answers ACTIVE_HOLD_EXISTS. |
+| A42 | The confirm response lists `seatIds` in seat order (section, row, number). hold_seats keeps no request order, so the order of the hold response (A26) can't be repeated. |

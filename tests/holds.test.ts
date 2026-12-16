@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
-import { RUN, api, bookSeat, createEvent, db, deadHoldLocker } from './helpers';
+import { RUN, api, bookSeat, createEvent, db, deadHoldLocker, setExpiry } from './helpers';
 
 let eventId: string;
 const locker = deadHoldLocker();
@@ -231,17 +231,19 @@ describe('ACTIVE_HOLD_EXISTS', () => {
 test("a user whose own hold is past expiry can hold again; the old hold becomes 'expired'", async () => {
   const user = `again-${RUN}`;
   const old = await hold(user, ['E-3-1']);
-  // Both timestamps in one UPDATE, or the 10-minute CHECK rejects it (PLAN.md §2 note 2).
-  await db.query(
-    `UPDATE holds SET created_at = t - interval '10 minutes', expires_at = t
-       FROM (SELECT clock_timestamp() - interval '1 second' AS t) c WHERE id = $1`,
-    [old],
-  );
+  await setExpiry(old, -1000);
   const fresh = await hold(user, ['E-3-2']);
   expect(await holdsOf(user)).toEqual([
     { id: old, status: 'expired' },
     { id: fresh, status: 'active' },
   ]);
-  // The request only marks the old hold expired; releasing its seat is the worker's job.
-  expect(await seatHolds(['E-3-1', 'E-3-2'])).toEqual({ 'E-3-1': old, 'E-3-2': fresh });
+  // The request only marks the old hold expired; releasing its seat is the worker's job, and a
+  // compose worker may already have done it. One statement, so both values come from one snapshot.
+  const { rows } = await db.query(
+    `SELECT h.released_at, s.current_hold_id FROM holds h, seats s
+      WHERE h.id = $1 AND s.event_id = $2 AND s.seat_id = 'E-3-1'`,
+    [old, eventId],
+  );
+  expect(rows[0].current_hold_id).toBe(rows[0].released_at === null ? old : null);
+  expect(await seatHolds(['E-3-2'])).toEqual({ 'E-3-2': fresh });
 });
