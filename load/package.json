@@ -1,0 +1,13 @@
+{
+  "name": "load",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "load": "node load.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "pg": "^8.23.1"
+  }
+}

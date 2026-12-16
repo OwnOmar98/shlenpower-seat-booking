@@ -6,7 +6,7 @@ TASK.md is the source of truth. This file records the agreed design and the buil
 ## 1. Repo layout
 
 ```
-package.json              npm workspaces; scripts: test, load (both: docker compose run --rm tools ...)
+package.json              npm workspaces; scripts: test, load (both: docker compose run --rm --build tools ...)
 docker-compose.yml
 Dockerfile                multi-stage: "backend" image (api, worker, migrate, tools) and "web" image
 nginx/nginx.conf          upstream api1 + api2, round robin, port 80 (host 8080)
@@ -534,14 +534,20 @@ Any seats still free at commit are back on sale.
 
 ### Load script
 
-- 1,000 users start at random offsets within 10 s.
-- Each user: GET seats → pick 1–4 random free seats → hold → confirm on 201.
+- `load/load.ts`, its own workspace, run by Node's built-in type stripping (no build step).
+  `npm run load -- [--users N] [--window SECONDS]`; defaults 1,000 users and 10 s.
+- Users start at random offsets within the window.
+- Each user: GET seats → pick 1–4 random free seats → hold → confirm on 201. User ids `load-{i}-{run suffix}`.
 - It prints:
-  - seats booked;
-  - double bookings, from the DB: `bookings ⋈ hold_seats` grouped by seat with count > 1, plus seats whose `current_booking_id` disagrees with hold_seats;
-  - failures by error code;
-  - p95 latency;
+  - seats booked (from the DB; the sum from confirm responses beside it);
+  - double bookings, from the DB: `bookings ⋈ hold_seats` grouped by seat with count > 1;
+  - three more DB invariant checks, in the same snapshot: a seat in more than one active hold or booking (R1); a seat whose
+    `current_hold_id`/`current_booking_id` points at a hold or booking whose hold_seats lacks it; a seat of an active hold or
+    booking that doesn't point at it;
+  - failures by request type and error code (A52);
+  - p95 latency per request type and overall;
   - total time.
+- Exits 1 if any check finds a violation.
 - It uses its own fresh event, so it can be re-run.
 
 ## 6. Compose services and startup order
@@ -563,7 +569,7 @@ Restart policy: every long-running service (postgres, redis, api1, api2, worker1
 
 Connection budget: 2×20 (api) + 2×5 (worker) + about 20 (tools) is under Postgres's default of 100 connections.
 
-`npm test` = `docker compose run --rm --build tools npm run test -w tests`. `npm run load` = `docker compose run --rm tools npm run load -w load`.
+`npm test` = `docker compose run --rm --build tools npm run test -w tests`. `npm run load` = `docker compose run --rm --build tools npm run load -w load --` (`--build` as for tests, so the image has the current script; `--` passes `--users`/`--window` through).
 
 ## 7. Build order
 
@@ -634,7 +640,7 @@ Each step ends with output shown to you, and you commit it.
 | A15 | `bookings` in GET /me is `[{ bookingId, seatIds, createdAt }]`.                                                                                                    |
 | A16 | The seed uses the fixed event id `00000000-0000-4000-8000-000000000001`; the page uses it as a constant. GET /events is added to list events. |
 | A17 | Waitlist position is 1-based among waiting entries in that section, by join order; null once offered or cancelled.                                                 |
-| A18 | Load script: 1,000 users start at random offsets within 10 s, on a fresh event each run.                                                                           |
+| A18 | Load script: 1,000 users start at random offsets within 10 s (the brief says "within the same minute"; 10 s is inside it and keeps the contention high), on a fresh event each run. Both are parameters (`--users`, `--window`). |
 | A19 | Cancelling a hold that is past expiry but not yet processed → 409 HOLD_NOT_ACTIVE.                                                                                 |
 | A20 | A hold may span sections. On release, each affected section is matched separately, in alphabetical order.                                                          |
 | A21 | Redis unavailable → POST /holds returns 503 SERVICE_UNAVAILABLE (a new code; fail closed, because R8 is graded); other endpoints keep working. |
@@ -665,3 +671,7 @@ Each step ends with output shown to you, and you commit it.
 | A46 | GET /me has no event in its path, so it covers all of the user's events (there is one in production). If the user has active holds in several events, `activeHold` is the newest. Seat ids are in seat order (as A42); bookings are oldest first, waitlist entries in join order. The three reads share one snapshot (a read-only REPEATABLE READ transaction, the one exception to "all transactions run at READ COMMITTED"). |
 | A47 | Cancelling a waitlist entry: only a `waiting` entry is cancelled (204). Already cancelled → 204; `offered` → 409 WAITLIST_ENTRY_OFFERED (a new code, A7); missing or someone else's → 404 WAITLIST_ENTRY_NOT_FOUND (a new code). |
 | A48 | Waitlist join validates like create-hold (A40): event id not a UUID → 404; section not exactly one of "A"–"E", or count not a whole JSON number 1–6 → 400; event missing → 404. |
+| A49 | Load script: each user makes one hold attempt and does not retry after a 409; the brief says each user "tries to hold" and confirms "if the hold succeeds". So not every seat need be sold, and no user comes near the rate limit. |
+| A50 | Load script: a user who sees fewer free seats than its random count (1–4) holds all the free ones; a user who sees none sends no hold, and the script prints how many did so. |
+| A51 | Load script: a request times out after 30 s. p95 is nearest-rank over every request of that type, failures and timeouts included. Total run time runs from the first user's start to the last user's end; event setup and the DB checks are excluded. p95 is measured by the client, in one Node process, so it includes the load generator's own work: parsing the 500-seat JSON for every user, and the client connection pool. |
+| A52 | Load script: any response other than the expected status (200 seats, 201 hold, 200 confirm) is a failed request, 409 SEAT_UNAVAILABLE included. It is labelled with the request type, the status and the error code, or `NGINX_HTML` (an nginx HTML error page), `NON_JSON_BODY`, `UNEXPECTED_STATUS` (JSON without an error code), `TIMEOUT`, or `NETWORK_ERROR` with the socket error code. |

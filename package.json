@@ -4,13 +4,15 @@
   "workspaces": [
     "apps/backend",
     "apps/web",
-    "tests"
+    "tests",
+    "load"
   ],
   "scripts": {
     "test": "docker compose run --rm --build tools npm run test -w tests",
+    "load": "docker compose run --rm --build tools npm run load -w load --",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "typecheck": "tsc --noEmit -p apps/backend && tsc --noEmit -p apps/web && tsc --noEmit -p tests"
+    "typecheck": "tsc --noEmit -p apps/backend && tsc --noEmit -p apps/web && tsc --noEmit -p tests && tsc --noEmit -p load"
   },
   "devDependencies": {
     "prettier": "^3.10.3"
