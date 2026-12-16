@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DatabaseError, Pool, PoolClient } from 'pg';
+import { invalid } from '../common/api-error';
 import { UUID } from '../common/uuid';
 import { withTransaction } from '../db/transaction';
 import { eventNotFound } from '../events/events.errors';
@@ -13,7 +14,6 @@ import {
   holdExpired,
   holdNotActive,
   holdNotFound,
-  invalid,
   seatUnavailable,
 } from './holds.errors';
 

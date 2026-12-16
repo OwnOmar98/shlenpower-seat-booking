@@ -200,7 +200,8 @@ Every transaction acquires locks in this order, skipping the steps it doesn't ne
 
 0. **Idempotency key row**: the claim INSERT (§4.6) is the first statement of the API transactions that take a key. Only requests with the same user and key contend on it.
 1. **Hold row(s)**: `SELECT ... FROM holds ... FOR NO KEY UPDATE`.
-2. **Section advisory locks**: `pg_advisory_xact_lock(hashtext(event_id || ':' || section))`, in alphabetical section order. Only the worker takes these.
+2. **Section advisory locks**: `pg_advisory_xact_lock(hashtext(event_id::text || ':' || section))`, in alphabetical section order.
+   Taken by the worker's release (§4.5 step 3) and by waitlist join (§4.8), always with exactly this key.
 3. **Seat rows**: one `SELECT ... ORDER BY section, row_number, seat_number FOR NO KEY UPDATE`, which locks every seat the transaction will touch, before any seat UPDATE.
 4. **Waitlist entry rows**: `FOR NO KEY UPDATE`, in `seq` order. Only the worker and waitlist cancel take these.
 5. **INSERT of new hold rows.** This takes the `holds_one_active_per_user` index entry.
@@ -213,6 +214,9 @@ The rules that follow from this order:
 - **A hold INSERT always comes after the seat locks.**
   - Otherwise create-hold for user U holds U's pending entry in the unique index and waits on a seat, while the worker holds that seat and waits on U's index entry to create U's offer.
 - **Create-hold lazily expires the user's own old hold before it locks any seat.** That puts the hold row first, matching the order above.
+- **The only hold row the worker locks after seats is the offer user's active hold, with `NOWAIT`, so it never waits.**
+  Otherwise U's create-hold (U's old hold row locked by lazy expiry, waiting on seats) and a release (seats locked, U's offer
+  INSERT waiting on that row through the one-active-hold index) deadlock. A row found, or 55P03 locked, skips U (A6).
 
 ## 4. Transactions, step by step
 
@@ -339,7 +343,8 @@ loop:
    -> status 'active' (not due) or 'confirmed', or released_at set: no-op, return
 2. sections = SELECT DISTINCT s.section FROM hold_seats hs JOIN seats s USING (event_id, seat_id)
               WHERE hs.hold_id=$h ORDER BY 1
-3. pg_advisory_xact_lock per section, in order
+3. pg_advisory_xact_lock(hashtext(event_id::text || ':' || section)) per section, in order
+   -- the same key as waitlist join (§4.8); keep the two identical
    -- Serializes two releases in the same section. Without it, the second worker's seat SELECT
    -- could start before the first commits, miss the seats the first returned to sale, and
    -- under-count what fits. The second release must see the first one's result.
@@ -360,13 +365,16 @@ loop:
        seats = lowest row that has `count` consecutive free seat numbers (lowest numbers first),
                else the first `count` free seats in lock order
        SAVEPOINT offer
+         SELECT 1 FROM holds WHERE event_id=$e AND user_id=$entryUser AND status='active' FOR NO KEY UPDATE NOWAIT
+           -> a row, or 55P03 (locked): ROLLBACK TO SAVEPOINT offer; skip (A6; §3: never wait on a hold row after seats)
          INSERT holds (event_id, user_id, waitlist_entry_id, created_at, expires_at)  -- clock_timestamp() pattern
-           -> 23505 on holds_one_active_per_user: ROLLBACK TO SAVEPOINT offer; skip (entry stays waiting)
+           -> 23505 on holds_one_active_per_user (an active hold committed after the check): ROLLBACK TO SAVEPOINT offer; skip
          INSERT hold_seats ...
          UPDATE seats SET current_hold_id=$offer, updated_at=clock_timestamp() WHERE ...
          UPDATE waitlist_entries SET status='offered', offered_at=clock_timestamp() WHERE id=$entry
        RELEASE SAVEPOINT offer
-       hooks.afterFirstOffer?.()        -- T3: throws (throw variant) or SIGKILLs the process (kill variant), before commit
+       hooks.afterFirstOffer?.()        -- awaited, once per release, before commit. T3: throws (throw variant) or SIGKILLs
+                                        -- the process (kill variant); the R5 and cancel-race tests pause in it
        free -= seats
 7. UPDATE holds SET released_at=clock_timestamp() WHERE id=$h
 ```
@@ -427,14 +435,23 @@ Any seats still free at commit are back on sale.
 ### 4.8 Waitlist and reads
 
 - **Join:**
-  - `INSERT waitlist_entries`; 23505 → 409 ALREADY_ON_WAITLIST.
   - Section must be A–E and count 1–6, else 400.
+  - One transaction: `pg_advisory_xact_lock(hashtext($eventId::uuid::text || ':' || section))` (the worker's key, §4.5 step 3)
+    first, then one statement: `INSERT waitlist_entries ... RETURNING seq` in a CTE, and the position from it.
+  - The `::uuid` cast makes the key the stored lowercase form: the path id is accepted in any case, and `hashtext` of the raw
+    text would give an id in capitals a different lock.
+  - 23505 → 409 ALREADY_ON_WAITLIST.
   - Position = `count(*)` of waiting entries in the section with `seq <= mine`.
+  - Why the lock: under READ COMMITTED the count can't see a concurrent join that hasn't committed, and seq order
+    can differ from commit order, so concurrent joins got duplicate positions. The lock serializes joins per section.
+  - Lock order (§3): advisory lock, then the entry INSERT. The worker takes the advisory lock, then seats, then entries.
   - Joining does not trigger matching.
 - **Cancel:**
-  - `UPDATE waitlist_entries SET status='cancelled', cancelled_at=clock_timestamp() WHERE id=$id AND user_id=$u AND status <> 'cancelled'`.
-  - Not mine or missing → 404; otherwise 204. An already-cancelled entry also returns 204.
-  - The UPDATE's row lock serializes it against the worker's entry lock.
+  - `UPDATE waitlist_entries SET status='cancelled', cancelled_at=clock_timestamp() WHERE id=$id AND user_id=$u AND status = 'waiting'`.
+  - 0 rows: read the entry's status. Not mine or missing → 404 WAITLIST_ENTRY_NOT_FOUND; `offered` → 409 WAITLIST_ENTRY_OFFERED;
+    already `cancelled` → 204.
+  - The UPDATE's row lock serializes it against the worker's entry lock. A cancel that waited on the worker rechecks
+    `status = 'waiting'` after the wait, so an entry offered meanwhile stays offered and the cancel gets 409.
 - **Seats:** `held` if `current_hold_id` is set, `booked` if `current_booking_id` is set, `mine` if the current hold is mine, active and not past expiry, otherwise `free`.
 - **GET /me:**
   - activeHold = `status='active' AND expires_at > clock_timestamp()`; `fromWaitlist = waitlist_entry_id IS NOT NULL`.
@@ -485,10 +502,28 @@ Any seats still free at commit are back on sale.
   - Immediately after the cancel, call `releaseHold(id, { afterFirstOffer: throw })` in the test process. Assert the hook fired.
   - Call `releaseHold(id)` again: this is the restart. Then check the invariants.
 - **T3, SIGKILL variant:**
-  - Immediately after the cancel, spawn `node dist/worker.main.js` with `FAULT_KILL_HOLD_ID=<id>`.
+  - The child needs about 600 ms to boot, longer than the 500 ms poll: spawned plainly after the cancel, it lost to the
+    compose workers 5 times out of 5. So the test gates the hold row:
+    - Immediately after the cancel, the test takes `FOR SHARE` on the hold row (the workers' `SKIP LOCKED` claim passes it by).
+    - It spawns `node dist/worker.main.js` with `FAULT_KILL_HOLD_ID=<id>`, waits until `pg_blocking_pids` shows the child
+      queued behind the gate, then rolls back. The child, first in the lock queue, gets the row.
   - Assert the child exited with signal SIGKILL. That proves it died after the first offer write and before commit.
   - Then wait (up to 5 s) for the compose workers to complete the release, and check the invariants.
 - **If a compose worker got there first** (the hook didn't fire, or the child exited 0 because the hold was already released), repeat the scenario, up to 5×. This applies to both variants.
+- **T3 uses a fresh event per attempt**, so its seats and entries never meet other test files' data.
+- **R5, the release first (deterministic):** a hold past expiry and a waiting entry that fits. `releaseHold` pauses in
+  `afterFirstOffer` (hold row locked); during the pause the test sends the HTTP confirm and sees it waiting on a lock in
+  `pg_stat_activity`. The confirm must get 409 HOLD_EXPIRED, taking at least the pause.
+- **Cancel vs offer:** the same pause, with DELETE /waitlist/:entryId of the entry just offered. It must wait, then get
+  409 WAITLIST_ENTRY_OFFERED; the entry stays offered and the offer hold active.
+- **A25 skip path:** broken data makes the release fail for real: a waiting entry that already has an old offer hold, so the
+  offer INSERT hits `UNIQUE(holds.waitlist_entry_id)` (not the one-active-hold 23505) and the release rolls back. A
+  `SweeperService` runs in the test process (no fault hook; a wrapper only counts `releaseSteps` calls). The hold is first
+  in claim order, so without the skip it would be claimed on every poll. Asserts exactly 3 attempts, still 3 after four more
+  polls, and nothing changed. The compose workers hit the same failure and skip it after their own 3 attempts, so other
+  expired holds can wait about a second; afterwards the test marks the hold released, so restarted workers don't retry it.
+- **Picker and offers:** compose workers release a cancelled hold in a section booked except chosen seats; checks the picker
+  (A24), skipping (A4, A6), cancelled entries, and the offer in GET /me (`fromWaitlist: true`) being confirmable.
 - **T4:**
   - 15 requests from one user via nginx, concurrently.
   - Exactly 10 non-429s and 5 × 429 with `Retry-After` between 1 and 60.
@@ -559,7 +594,7 @@ Each step ends with output shown to you, and you commit it.
 6. **Waitlist** join/cancel, GET /me, offers inside the release transaction, then T3: the throw variant, then the SIGKILL variant.
    - The release's lock order becomes hold row -> section advisory locks (sorted) -> seats (§4.5 steps 2-4). Build step 4's release locks
      only the hold's own seats; build step 6 adds §4.5 steps 2-4: the section locks, then the released and free seats.
-   - T3's throw variant must also cover the 3-attempt skip path (A25), which has no test yet.
+   - The 3-attempt skip path (A25) gets its own test (§5 test notes).
 7. **Load script.** I'll ask before the first full run.
 8. **Web page, time-boxed to 2 hours**, built in this priority order:
    1. seat grid with 1 s polling (plus the name field and the event time it needs);
@@ -574,9 +609,7 @@ Each step ends with output shown to you, and you commit it.
    - It copes with non-JSON error bodies: nginx answers malformed URLs, 502 and 504 with HTML.
    Whatever doesn't fit in the 2 hours goes into the README's "skipped" section.
 9. **DESIGN.md and README.**
-   - "Where the AI was wrong" is kept up to date from step 1. Entries so far:
-     - `AT TIME ZONE` without the `TIMESTAMP` keyword: you caught it by running it.
-     - The worker's lock order deadlock: you caught it by reasoning about the lock order.
+   - The README gets a "Where the AI was wrong" section in step 9; you keep the list and will provide it.
    - NOTIFY goes in DESIGN.md as a later improvement.
    - The README documents A27: a section can have free seats and waiting entries at the same time.
 
@@ -589,8 +622,8 @@ Each step ends with output shown to you, and you commit it.
 | A3  | A seat bound to a dead hold that hasn't been released yet is not free to the public. It goes to the waitlist first.                                                |
 | A4  | On release, the worker loops over waiting entries in join order and skips any that don't fit. Large groups can be starved; this follows from the brief's own rule. |
 | A5  | "Fits the free seats" means all free seats in the section, not only the released ones.                                                                             |
-| A6  | A waitlisted user who has an active hold (including one past expiry that hasn't been processed yet) is skipped and stays waiting.                                  |
-| A7  | An entry stays `offered` after its offer expires or is confirmed; it gets no second offer. The user may join again.                                                |
+| A6  | A waitlisted user who has an active hold (including one past expiry that hasn't been processed yet) is skipped and stays waiting. If the user's hold row is locked at the moment the release reaches them (they are confirming or cancelling it, or another worker is releasing it), the entry is skipped and stays waiting, even if they end up with no hold; the next release in that section will reach them again.                                  |
+| A7  | An entry stays `offered` after its offer expires or is confirmed; it gets no second offer. The user may join again. An offered entry can't be cancelled (409 WAITLIST_ENTRY_OFFERED): the user has an offer, and drops it by cancelling the hold. |
 | A8  | T4 "accepted" means "not 429": 10 non-429 responses and 5 × 429.                                                                                                   |
 | A9  | Every POST /holds that passes the X-User-Id check counts toward R8, including ones that end in 400 or 409. Two exceptions: idempotent replays (answered before the limiter) and 429s (not added to the window). A malformed JSON body is rejected by the body parser before the X-User-Id check, so it doesn't count either. |
 | A10 | 404/409 responses decided inside the business transaction are stored and replayed under an idempotency key for 24 h. EVENT_NOT_FOUND and the 400s are decided before it and are not stored (A40); neither are 429s and 500s. |
@@ -629,3 +662,6 @@ Each step ends with output shown to you, and you commit it.
 | A43 | The hold rate limit is per user across all events (key `rl:hold:{userId}`), not per event. Retry-After is the whole seconds until the oldest counted request leaves the 60 s window, rounded up, at least 1. |
 | A44 | Redis commands time out after 1 s (a hanging Redis gives a 503 in about 1 s, and /health reports it down). A hold request that timed out may still be counted in the window once Redis catches up, although it got a 503. |
 | A45 | The Idempotency-Key is used exactly as sent (it is not UTF-8 decoded like X-User-Id), and its 1–255 limit counts characters as Node reads them, one per byte. An empty Idempotency-Key header counts as present, so it gets 400. A request with an invalid key still counts toward R8, because the limiter runs before validation (A9). |
+| A46 | GET /me has no event in its path, so it covers all of the user's events (there is one in production). If the user has active holds in several events, `activeHold` is the newest. Seat ids are in seat order (as A42); bookings are oldest first, waitlist entries in join order. The three reads share one snapshot (a read-only REPEATABLE READ transaction, the one exception to "all transactions run at READ COMMITTED"). |
+| A47 | Cancelling a waitlist entry: only a `waiting` entry is cancelled (204). Already cancelled → 204; `offered` → 409 WAITLIST_ENTRY_OFFERED (a new code, A7); missing or someone else's → 404 WAITLIST_ENTRY_NOT_FOUND (a new code). |
+| A48 | Waitlist join validates like create-hold (A40): event id not a UUID → 404; section not exactly one of "A"–"E", or count not a whole JSON number 1–6 → 400; event missing → 404. |

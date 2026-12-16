@@ -20,3 +20,8 @@ export class ApiError extends HttpException {
 export function errorBody(code: string, message: string, details?: Record<string, unknown>) {
   return { error: { ...details, code, message } };
 }
+
+// 400 INVALID_REQUEST, for any request that fails validation.
+export function invalid(message: string) {
+  return new ApiError(400, 'INVALID_REQUEST', message);
+}

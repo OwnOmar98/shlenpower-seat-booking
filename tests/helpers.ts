@@ -147,3 +147,78 @@ export async function waitFor<T>(check: () => Promise<T | undefined>, timeoutMs:
     await new Promise((r) => setTimeout(r, 25));
   }
 }
+
+// Books every seat of `section` except `except`, as one confirmed hold and booking of a filler
+// user, in one statement. Used to leave exactly the seats a test wants free.
+export async function fillSection(eventId: string, section: string, except: string[]) {
+  await db.query(
+    `WITH h AS (
+       INSERT INTO holds (event_id, user_id, status, created_at, expires_at)
+       SELECT $1, 'filler', 'confirmed', t, t + interval '10 minutes'
+         FROM (SELECT clock_timestamp() AS t) c
+       RETURNING id
+     ), b AS (
+       INSERT INTO bookings (event_id, hold_id, user_id) SELECT $1, id, 'filler' FROM h
+       RETURNING id, hold_id
+     ), hs AS (
+       INSERT INTO hold_seats (hold_id, event_id, seat_id)
+       SELECT b.hold_id, $1, s.seat_id FROM b, seats s
+        WHERE s.event_id = $1 AND s.section = $2 AND s.seat_id <> ALL($3)
+     )
+     UPDATE seats SET current_booking_id = (SELECT id FROM b), updated_at = clock_timestamp()
+      WHERE event_id = $1 AND section = $2 AND seat_id <> ALL($3)`,
+    [eventId, section, except],
+  );
+}
+
+export async function holdSeats(eventId: string, userId: string, seatIds: string[]) {
+  const res = await api(`/events/${eventId}/holds`, {
+    method: 'POST',
+    userId,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ seatIds }),
+  });
+  if (res.status !== 201) throw new Error(`hold ${seatIds}: ${res.status} ${await res.text()}`);
+  return (await res.json()).holdId as string;
+}
+
+export async function joinWaitlist(
+  eventId: string,
+  userId: string,
+  section: string,
+  count: number,
+) {
+  const res = await api(`/events/${eventId}/waitlist`, {
+    method: 'POST',
+    userId,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ section, count }),
+  });
+  if (res.status !== 201) throw new Error(`join ${section}: ${res.status} ${await res.text()}`);
+  return (await res.json()).entryId as string;
+}
+
+export const cancelHold = (holdId: string, userId: string) =>
+  api(`/holds/${holdId}`, { method: 'DELETE', userId });
+
+export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// The compose workers release due holds too, so a test that must make the release itself (a hook
+// firing in this process, or a fault-mode child) can lose the race to them. run() returns
+// undefined when a compose worker got there first; the scenario is then repeated, with fresh data,
+// up to `max` times. Prints which attempt took the intended path.
+export async function retryIfWorkerFirst<T>(
+  label: string,
+  run: (attempt: number) => Promise<T | undefined>,
+  max = 5,
+) {
+  for (let attempt = 1; attempt <= max; attempt++) {
+    const result = await run(attempt);
+    if (result !== undefined) {
+      console.log(`${label}: intended path on attempt ${attempt}`);
+      return result;
+    }
+    console.log(`${label}: attempt ${attempt}, a compose worker got there first; repeating`);
+  }
+  throw new Error(`${label}: a compose worker got there first ${max} times`);
+}

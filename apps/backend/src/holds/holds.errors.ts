@@ -1,9 +1,5 @@
 import { ApiError } from '../common/api-error';
 
-export function invalid(message: string) {
-  return new ApiError(400, 'INVALID_REQUEST', message);
-}
-
 export function seatUnavailable(unavailable: string[]) {
   return new ApiError(409, 'SEAT_UNAVAILABLE', notFreeMessage(unavailable), { unavailable });
 }

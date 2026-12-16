@@ -7,10 +7,21 @@ import { DbModule } from './db/db.module';
 import { EventsModule } from './events/events.module';
 import { HealthModule } from './health/health.module';
 import { HoldsModule } from './holds/holds.module';
+import { MeModule } from './me/me.module';
 import { RedisModule } from './redis/redis.module';
+import { WaitlistModule } from './waitlist/waitlist.module';
 
 @Module({
-  imports: [ConfigModule, DbModule, RedisModule, HealthModule, EventsModule, HoldsModule],
+  imports: [
+    ConfigModule,
+    DbModule,
+    RedisModule,
+    HealthModule,
+    EventsModule,
+    HoldsModule,
+    WaitlistModule,
+    MeModule,
+  ],
   providers: [
     { provide: APP_GUARD, useClass: UserIdGuard },
     { provide: APP_FILTER, useClass: HttpErrorFilter },
