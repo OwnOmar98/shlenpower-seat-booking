@@ -44,10 +44,10 @@ Postgres and Redis get no host ports, which avoids the clash with whatever alrea
 
 ## 2. Schema
 
-Migration `001_init.sql` is the reviewed schema from `~/Downloads/shlenpower-schema.sql`, unchanged:
+Migration `001_init.sql` is the reviewed schema with only its first comment line changed (it used to say "draft for PLAN.md"):
 
 ```sql
--- Seat booking schema (draft for PLAN.md). Creation order matters: each table references the ones above it.
+-- Initial schema: events, waitlist entries, holds, bookings, seats, hold seats and idempotency keys. Creation order matters: each table references the ones above it.
 
 CREATE TABLE events (
   id         uuid PRIMARY KEY,
@@ -482,16 +482,18 @@ Any seats still free at commit are back on sale.
 | redis            | redis:7-alpine; healthcheck `redis-cli ping`                                               | —                                                           | none      |
 | migrate          | backend: `node-pg-migrate up`, then `node dist/seed.js` (idempotent, fixed event UUID); exits 0 | postgres healthy                                            | none      |
 | api1, api2       | backend: `node dist/main.js`, `INSTANCE_ID=api1/api2`, pg pool 20; healthcheck `/health`   | migrate completed, redis healthy                            | none      |
-| worker1, worker2 | backend: `node dist/worker.main.js` (Nest application context, no HTTP), `INSTANCE_ID=worker1/worker2`, pg pool 5; no healthcheck (no port); `restart: unless-stopped` | migrate completed | none |
-| nginx            | nginx:alpine, round robin, keepalive; default `proxy_next_upstream` (does not retry POSTs) | api1 + api2 healthy                                         | 8080      |
+| worker1, worker2 | backend: `node dist/worker.main.js` (Nest application context, no HTTP), `INSTANCE_ID=worker1/worker2`, pg pool 5; no healthcheck (no port) | migrate completed | none |
+| nginx            | nginx:1.31-alpine, round robin (shared `zone`), keepalive (`keepalive_timeout 4s`, below Node's 5 s); upstreams re-resolved through Docker DNS (`resolver 127.0.0.11`, `server ... resolve`) so a recreated API container's new IP is picked up; default `proxy_next_upstream` (does not retry POSTs) | api1 + api2 healthy                                         | 8080      |
 | web              | web image: `next start`, rewrites `/api/*` → `http://nginx/*`                              | nginx                                                       | 3000      |
 | tools            | backend, profile `tools`: runs Vitest or the load script                                   | — (checks `/health` first, fails fast with a clear message) | none      |
 
 Startup order: postgres + redis → migrate → api ×2 + worker ×2 → nginx → web.
 
+Restart policy: every long-running service (postgres, redis, api1, api2, worker1, worker2, nginx, web) has `restart: unless-stopped`, so the whole stack comes back after a Docker restart. migrate (one-shot) and tools have none.
+
 Connection budget: 2×20 (api) + 2×5 (worker) + about 20 (tools) is under Postgres's default of 100 connections.
 
-`npm test` = `docker compose run --rm tools npm run test -w tests`. `npm run load` = `docker compose run --rm tools npm run load -w load`.
+`npm test` = `docker compose run --rm --build tools npm run test -w tests`. `npm run load` = `docker compose run --rm tools npm run load -w load`.
 
 ## 7. Build order
 

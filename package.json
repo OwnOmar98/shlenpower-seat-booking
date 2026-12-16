@@ -1,0 +1,17 @@
+{
+  "name": "shlenpower-seat-booking",
+  "private": true,
+  "workspaces": [
+    "apps/backend",
+    "apps/web",
+    "tests"
+  ],
+  "scripts": {
+    "test": "docker compose run --rm --build tools npm run test -w tests",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "prettier": "^3.10.3"
+  }
+}

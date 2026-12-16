@@ -1,6 +1,6 @@
 ---
 paths:
-  - "apps/backend/**"
+  - 'apps/backend/**'
 ---
 
 # Database rules
