@@ -1,6 +1,6 @@
 import { Global, Inject, Module, OnApplicationShutdown } from '@nestjs/common';
 import Redis from 'ioredis';
-import { required } from './config/config.module';
+import { required } from '../config/config.module';
 
 @Global()
 @Module({

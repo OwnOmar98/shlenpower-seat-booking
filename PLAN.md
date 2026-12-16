@@ -16,8 +16,20 @@ apps/backend/             one NestJS project, plain pg (no ORM), two entrypoints
   src/db/                 DbModule: pg Pool provider (shared by both entrypoints)
   src/config/             ConfigModule: env parsing (shared by both entrypoints)
   src/main.ts             API entrypoint: NestFactory.create(AppModule), HTTP on :3000
-  src/app.module.ts       AppModule = DbModule + ConfigModule + RedisModule + HTTP feature modules
-                          (controllers, X-User-Id guard, rate limiter, idempotency)
+  src/app.module.ts       AppModule = ConfigModule + DbModule + RedisModule + the feature modules below;
+                          registers the global X-User-Id guard and the error filter
+  src/common/             ApiError, HttpErrorFilter, UserIdGuard + @UserId(), the UUID regex
+  src/redis/              RedisModule: ioredis client (API only)
+  src/health/             HealthModule: GET /health (the guard exempts HealthController)
+  src/events/             EventsModule: GET /events, /events/:id, /events/:id/seats; eventNotFound
+  src/holds/              HoldsModule: create hold, confirm, cancel (§4.2-4.4) and seat-id validation
+  src/idempotency/        (step 5) lookup, claim and stored responses (§4.6)
+  src/rate-limit/         (step 5) Redis limiter for POST /holds (§4.7)
+  src/waitlist/           (step 6) join and cancel (§4.8)
+                          Every feature folder has the same shape: a thin controller (params, user id, status
+                          codes), a service that owns the transactions and the SQL, and an errors file. There is
+                          no repository layer: each transaction is one function in its service, so the lock
+                          order (§3) reads top to bottom in one place.
   src/worker.main.ts      worker entrypoint: NestFactory.createApplicationContext(WorkerModule), no HTTP server;
                           calls app.enableShutdownHooks() so `docker stop` (SIGTERM) stops the sweeper cleanly;
                           normally calls SweeperService.start(). Fault mode for the T3 SIGKILL test only: if

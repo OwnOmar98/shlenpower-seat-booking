@@ -1,6 +1,6 @@
 import { CanActivate, ExecutionContext, Injectable, createParamDecorator } from '@nestjs/common';
 import type { IncomingMessage } from 'node:http';
-import { HealthController } from '../health.controller';
+import { HealthController } from '../health/health.controller';
 import { ApiError } from './api-error';
 
 type UserRequest = IncomingMessage & { userId?: string };

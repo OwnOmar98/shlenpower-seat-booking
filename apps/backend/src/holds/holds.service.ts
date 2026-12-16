@@ -1,28 +1,28 @@
-import { Body, Controller, Delete, HttpCode, Inject, Param, Post } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { DatabaseError, Pool, PoolClient } from 'pg';
-import { withTransaction } from './db/transaction';
-import { UUID, eventNotFound } from './events.controller';
-import { ApiError } from './http/api-error';
-import { UserId } from './http/user-id.guard';
+import { UUID } from '../common/uuid';
+import { withTransaction } from '../db/transaction';
+import { eventNotFound } from '../events/events.errors';
+import {
+  activeHoldExists,
+  holdExpired,
+  holdNotActive,
+  holdNotFound,
+  invalid,
+  seatUnavailable,
+} from './holds.errors';
 
 const SEAT_ID = /^[A-E]-(10|[1-9])-(10|[1-9])$/;
 const MAX_SEATS = 6;
 
-@Controller()
-export class HoldsController {
+@Injectable()
+export class HoldsService {
   constructor(@Inject(Pool) private readonly pool: Pool) {}
 
-  // Pipeline: PLAN.md §4.1. The X-User-Id guard has already run.
-  @Post('events/:eventId/holds')
-  @HttpCode(201)
-  async create(
-    @Param('eventId') eventId: string,
-    @Body() body: { seatIds?: unknown },
-    @UserId() userId: string,
-  ) {
-    // Step 5: idempotency lookup (§4.6), then the rate limiter (§4.7), go here.
+  // Validation order: PLAN.md §4.1 step 4.
+  async create(eventId: string, rawSeatIds: unknown, userId: string) {
     if (!UUID.test(eventId)) throw eventNotFound();
-    const seatIds = parseSeatIds(body?.seatIds);
+    const seatIds = parseSeatIds(rawSeatIds);
     await this.checkSeatsExist(eventId, seatIds);
     // Every 400/404 is decided above, outside the transaction: none is stored under a key.
     return withTransaction(this.pool, (client) => {
@@ -31,18 +31,13 @@ export class HoldsController {
     });
   }
 
-  // PLAN.md §4.3. Step 5 adds the idempotency lookup before, and the claim inside, the transaction.
-  @Post('holds/:holdId/confirm')
-  @HttpCode(200)
-  async confirm(@Param('holdId') holdId: string, @UserId() userId: string) {
+  async confirm(holdId: string, userId: string) {
     if (!UUID.test(holdId)) throw holdNotFound();
     return withTransaction(this.pool, (client) => confirmHold(client, holdId, userId));
   }
 
-  // PLAN.md §4.4. Seats are left to the worker (A1).
-  @Delete('holds/:holdId')
-  @HttpCode(204)
-  async cancel(@Param('holdId') holdId: string, @UserId() userId: string) {
+  // PLAN.md §4.4.
+  async cancel(holdId: string, userId: string) {
     if (!UUID.test(holdId)) throw holdNotFound();
     await withTransaction(this.pool, async (client) => {
       await lockOwnHold(client, holdId, userId);
@@ -93,7 +88,7 @@ async function createHold(client: PoolClient, eventId: string, userId: string, s
   const taken = new Set(rows.filter((r) => r.taken).map((r) => r.seat_id));
   if (taken.size > 0) {
     const unavailable = seatIds.filter((id) => taken.has(id));
-    throw new ApiError(409, 'SEAT_UNAVAILABLE', notFreeMessage(unavailable), { unavailable });
+    throw seatUnavailable(unavailable);
   }
   // 4. Both timestamps from one clock_timestamp() (R4, and the CHECK on holds).
   const hold = await client
@@ -193,29 +188,4 @@ function parseSeatIds(value: unknown): string[] {
   if (bad.length > 0) throw invalid(`Invalid seat ids: ${bad.map(String).join(', ')}`);
   if (new Set(value).size !== value.length) throw invalid('seatIds contains duplicates');
   return value;
-}
-
-function notFreeMessage(ids: string[]) {
-  if (ids.length === 1) return `Seat ${ids[0]} is not free`;
-  return `Seats ${ids.slice(0, -1).join(', ')} and ${ids.at(-1)} are not free`;
-}
-
-function invalid(message: string) {
-  return new ApiError(400, 'INVALID_REQUEST', message);
-}
-
-function activeHoldExists() {
-  return new ApiError(409, 'ACTIVE_HOLD_EXISTS', 'You already have an active hold for this event');
-}
-
-function holdNotFound() {
-  return new ApiError(404, 'HOLD_NOT_FOUND', 'Hold not found');
-}
-
-function holdExpired() {
-  return new ApiError(409, 'HOLD_EXPIRED', 'The hold has expired');
-}
-
-function holdNotActive() {
-  return new ApiError(409, 'HOLD_NOT_ACTIVE', 'The hold is no longer active');
 }
