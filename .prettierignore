@@ -1,0 +1,6 @@
+ai-session/
+dist/
+.next/
+coverage/
+package-lock.json
+PLAN.md
